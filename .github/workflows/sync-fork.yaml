@@ -7,8 +7,8 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
-# Same group as release.yaml: never let a sync and a release push at once.
 concurrency:
   group: push-to-main
   cancel-in-progress: false
@@ -22,16 +22,39 @@ jobs:
           fetch-depth: 0
 
       - name: Rebase onto upstream
+        id: rebase
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/magnusoverli/opencode.git
+          git remote add upstream https://github.com/magnusoverli/opencode.git || true
           git fetch upstream main
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "Already up to date"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git rebase upstream/main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Push
-        run: git push --force-with-lease origin main
+      - name: Bump version and push
+        if: steps.rebase.outputs.changed == 'true'
+        id: bump
+        run: |
+          CURRENT=$(sed -n 's/^version: "\(.*\)"$/\1/p' ha_opencode/config.yaml)
+          BASE=$(echo "$CURRENT" | awk -F. '{print $1"."$2"."$3}')
+          LAST=$(echo "$CURRENT" | awk -F. '{print $4}')
+          NEXT="${BASE}.$(( ${LAST:-0} + 1 ))"
+          sed -i "s/^version: .*/version: \"${NEXT}\"/" ha_opencode/config.yaml
+          sed -i "s|^image: .*|image: \"ghcr.io/${{ github.repository_owner }}/ha_opencode\"|" ha_opencode/config.yaml
+          git add ha_opencode/config.yaml
+          git commit -m "chore: CARSON ${NEXT}"
+          git tag "v${NEXT}"
+          git push --force-with-lease origin main
+          git push origin "v${NEXT}"
+          echo "version=${NEXT}" >> "$GITHUB_OUTPUT"
+
+      - name: Start the image build
+        if: steps.rebase.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run build.yaml --ref main -f version=${{ steps.bump.outputs.version }}
