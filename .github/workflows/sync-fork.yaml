@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: write
-  workflows: write
 
 jobs:
   sync:
@@ -26,6 +25,11 @@ jobs:
           git remote add upstream https://github.com/magnusoverli/opencode.git
           git fetch upstream main
           git merge upstream/main --no-edit
+
+      - name: Keep this fork's GitHub Actions workflows
+        run: |
+          git restore --source=HEAD^1 --staged --worktree .github/workflows
+          git commit --amend --no-edit
 
       - name: Push the merged fork back to GitHub
         run: git push origin main
