@@ -1,5 +1,5 @@
 ---
-name: "OpenCode v.2"
+name: "OpenCode 2.0"
 description: "AI coding agent for editing Home Assistant configuration with deep MCP integration and LSP support"
 version: "3.6.0"
 slug: "ha_opencode"
