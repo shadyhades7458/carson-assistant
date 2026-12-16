@@ -1,6 +1,8 @@
 ---
-name: "OpenCode 2.0"
-description: "AI coding agent for editing Home Assistant configuration with deep MCP integration and LSP support"
+name: "C.A.R.S.O.N."
+description: |
+  C.A.R.S.O.N. — Central Assistant for Residence Systems, Operations & Networks
+  AI coding agent for editing Home Assistant configuration with deep MCP integration and LSP support
 version: "3.6.0"
 slug: "ha_opencode"
 image: "ghcr.io/magnusoverli/ha_opencode"
@@ -16,7 +18,7 @@ ingress: true
 ingress_port: 8099
 ingress_stream: true
 panel_icon: mdi:face-agent
-panel_title: Assistant
+panel_title: C.A.R.S.O.N.
 ports:
   4096/tcp: null
   4097/tcp: null
