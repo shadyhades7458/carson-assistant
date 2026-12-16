@@ -2,34 +2,36 @@ name: Sync fork with upstream
 
 on:
   schedule:
-    # Every Monday at 13:00 UTC
     - cron: "0 13 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# Same group as release.yaml: never let a sync and a release push at once.
+concurrency:
+  group: push-to-main
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out your fork
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Merge in upstream changes
+      - name: Rebase onto upstream
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/magnusoverli/opencode.git
           git fetch upstream main
-          git merge upstream/main --no-edit
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date"
+            exit 0
+          fi
+          git rebase upstream/main
 
-      - name: Keep this fork's GitHub Actions workflows
-        run: |
-          git restore --source=HEAD^1 --staged --worktree .github/workflows
-          git commit --amend --no-edit
-
-      - name: Push the merged fork back to GitHub
-        run: git push origin main
+      - name: Push
+        run: git push --force-with-lease origin main
