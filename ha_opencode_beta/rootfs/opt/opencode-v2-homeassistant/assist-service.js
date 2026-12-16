@@ -1,11 +1,12 @@
 import { once } from "node:events";
-import { AssistRpc } from "./assist-rpc.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { AssistRpc, MAX_DESCRIPTION, MAX_MESSAGES, MAX_REQUEST_BYTES, MAX_TOOLS, validToolName } from "./assist-rpc.js";
 
 export class AssistError extends Error {
   constructor(status, code) { super(code); this.status = status; }
 }
 const requireValue = (value, status, code) => { if (!value) throw new AssistError(status, code); };
-export async function readAssistJson(req, limit = 524288) {
+export async function readAssistJson(req, limit = MAX_REQUEST_BYTES) {
   requireValue(req.headers["content-type"]?.split(";")[0] === "application/json", 415, "json_required");
   const chunks = []; let size = 0;
   for await (const chunk of req) {
@@ -22,7 +23,8 @@ export function assistJson(res, status, value) {
 
 // Fixed-purpose facade: never forward caller paths, headers, sessions, file
 // attachments, agents or permissions to the privileged OpenCode API.
-export function createAssistService({ client, authenticate, revokePairing, directory }) {
+export function createAssistService({ client, authenticate, revokePairing, directory,
+  readinessTimeoutMs = 15_000, readinessPollMs = 250 }) {
   const active = new Map();
   const starting = new Set();
   let closing = false;
@@ -31,11 +33,50 @@ export function createAssistService({ client, authenticate, revokePairing, direc
   // is a different OpenCode location and may not have the managed provider/model
   // configuration or private Assist agent. Tests may use an explicit location.
   const location = directory === undefined ? undefined : { directory };
+  const supportsText = model => model.enabled !== false && model.capabilities?.input?.includes("text") && model.capabilities?.output?.includes("text");
   async function models() {
     const result = await client.model.list({ location });
-    return result.data.filter((model) => model.enabled !== false && model.capabilities?.input?.includes("text") && model.capabilities?.output?.includes("text"))
+    return result.data.filter(supportsText)
       .map((model) => ({ id: model.id, providerID: model.providerID, name: model.name,
         tools: model.capabilities.tools === true }));
+  }
+  // A location evicted during idle may take time to register its plugin and
+  // providers. Only repeat discovery reads, never session creation or a prompt.
+  async function waitForReadiness(body, signal) {
+    const { id, providerID } = body.model ?? {};
+    requireValue(typeof id === "string" && id && typeof providerID === "string" && providerID, 400, "unsupported_model");
+    const deadline = AbortSignal.timeout(readinessTimeoutMs);
+    const options = { signal: AbortSignal.any([signal, deadline]) };
+    let active = false;
+    try {
+      while (true) {
+        options.signal.throwIfAborted();
+        try {
+          if (!active) {
+            const plugins = await client.plugin.list({ location }, options);
+            const status = plugins.data.find(plugin => plugin.id === "homeassistant.assist")?.state?.status;
+            requireValue(status !== "failed", 503, "assist_plugin_failed");
+            active = status === "active";
+          }
+          if (active) {
+            const catalog = await client.model.list({ location }, options);
+            const model = catalog.data.find(entry => entry.id === id && entry.providerID === providerID);
+            if (model) {
+              requireValue(supportsText(model) && (!body.tools.length || model.capabilities.tools === true), 400, "unsupported_model");
+              options.signal.throwIfAborted();
+              return model;
+            }
+          }
+        } catch (error) {
+          if (error?._tag !== "ServiceUnavailableError") throw error;
+        }
+        await delay(readinessPollMs, undefined, options);
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!deadline.aborted) throw error;
+      throw new AssistError(503, active ? "model_catalog_not_ready" : "assist_not_ready");
+    }
   }
   async function info() {
     return { version: 1, conversation: true, generate_data: true, streaming: true,
@@ -99,13 +140,31 @@ export function createAssistService({ client, authenticate, revokePairing, direc
         const body = await readAssistJson(req);
         requireValue(body && typeof body === "object" && Object.keys(body).every((key) => ["system", "messages", "tools", "model"].includes(key)), 400, "invalid_request");
         requireValue(Array.isArray(body.tools) && Array.isArray(body.messages) && typeof body.system === "string", 400, "invalid_request");
-        const model = (await models()).find((candidate) => candidate.id === body.model?.id && candidate.providerID === body.model?.providerID);
-        requireValue(model && (!body.tools.length || model.tools), 400, "unsupported_model");
+        const model = await waitForReadiness(body, reservation.abort.signal);
+        reservation.abort.signal.throwIfAborted();
+        requireValue(body.tools.length <= MAX_TOOLS, 400, "too_many_tools");
+        requireValue(body.messages.length <= MAX_MESSAGES, 400, "history_too_long");
+        const names = new Set();
+        for (const tool of body.tools) {
+          requireValue(validToolName(tool?.name) && !names.has(tool.name), 400, "invalid_tool_name");
+          names.add(tool.name);
+          requireValue(typeof tool.description === "string" &&
+            (tool.description.length <= MAX_DESCRIPTION || [...tool.description].length <= MAX_DESCRIPTION),
+            400, "invalid_tool_description");
+          requireValue(tool.parameters && typeof tool.parameters === "object" && !Array.isArray(tool.parameters),
+            400, "invalid_tool_parameters");
+        }
         const session = await client.session.create({ title: "Home Assistant request", location, agent: "home-assistant-assist", model: { id: model.id, providerID: model.providerID },
           permissions: [{ action: "*", resource: "*", effect: "deny" }] });
         request = { sessionID: session.id, owner, abort: reservation.abort };
         request.abort.signal.throwIfAborted();
-        const prepared = await rpc.prepare({ sessionID: session.id, system: body.system, messages: body.messages, tools: body.tools });
+        const input = { sessionID: session.id, system: body.system, messages: body.messages, tools: body.tools };
+        requireValue(Buffer.byteLength(JSON.stringify(input)) <= MAX_REQUEST_BYTES, 413, "request_too_large");
+        const prepared = await rpc.prepare(input).catch(error => {
+          // RPC validation details can contain private conversation or tool data.
+          if (error?.type === "rpc.invalid_input") throw new AssistError(400, "invalid_assist_input");
+          throw error;
+        });
         request.id = prepared.requestID;
         active.set(request.id, request);
         starting.delete(reservation);
